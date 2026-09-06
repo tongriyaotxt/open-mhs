@@ -269,3 +269,8 @@ class Printer3DDriver(Driver):
         result = await self._device.connect()
         self._connected = result
         return result
+
+
+from openmhs.adapters.robots.microduck import (  # noqa: E402,F401
+    MicroduckDevice, MicroduckDriver, MockMicroduckServer,
+)

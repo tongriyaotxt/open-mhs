@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+*.egg-info/
+dist/
+build/
+
+# runtime logs & recorded frames
+cad_mcp.log
+examples/out/*.log
+examples/out/*.pkl
+examples/out/*.tmp

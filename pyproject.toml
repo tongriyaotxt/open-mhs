@@ -37,7 +37,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-mcp = ["mcp>=1.0"]
+mcp = ["mcp>=1.0,<2.0"]
 api = ["fastapi>=0.100", "uvicorn>=0.23"]
 pi = ["gpiozero", "picamera2; platform_machine=='aarch64' or platform_machine=='armv7l'"]
 arduino = ["pyserial>=3.5"]
