@@ -168,6 +168,7 @@ class MujocoMicroduckServer(MockMicroduckServer):
 
         # --- rendering ---
         self._renderer: Optional[Any] = None
+        self._vision_renderer: Optional[Any] = None  # small, for perception
         self._viewer: Optional[Any] = None
         self.video_frames: List[bytes] = []  # JPEG, third-person chase cam
         self._video_pkl = (Path(video_path) if video_path else
@@ -198,6 +199,7 @@ class MujocoMicroduckServer(MockMicroduckServer):
         self._apply_scene()
         mujoco.mj_forward(self.model, self.data)
         self._renderer = mujoco.Renderer(self.model, height=240, width=320)
+        self._vision_renderer = mujoco.Renderer(self.model, height=120, width=160)
         if self._want_viewer:
             self._viewer = mujoco.viewer.launch_passive(self.model, self.data)
         await super().start(host, port)
@@ -218,6 +220,12 @@ class MujocoMicroduckServer(MockMicroduckServer):
             except Exception:
                 pass
             self._renderer = None
+        if self._vision_renderer is not None:
+            try:
+                self._vision_renderer.close()
+            except Exception:
+                pass
+            self._vision_renderer = None
 
     # -- protocol overrides ------------------------------------------------------
 
@@ -293,6 +301,7 @@ class MujocoMicroduckServer(MockMicroduckServer):
         last_tof = 0.0
         last_video = 0.0
         last_dump = 0.0
+        last_vision = 0.0
         tick = 0
         while self._running:
             t0 = time.monotonic()
@@ -364,6 +373,12 @@ class MujocoMicroduckServer(MockMicroduckServer):
                 self.data.qvel[v:v + 6] = 0.0
 
             self._trunk_state()
+            # logical object position follows the physical ball (it can be
+            # nudged by the duck's feet) so reach checks stay honest
+            if self.object is not None and not self.object.get("picked"):
+                b = self._ball_qpos_adr
+                self.object["x"] = float(self.data.qpos[b])
+                self.object["y"] = float(self.data.qpos[b + 1])
             self.head = list(self.head_target)
             load = math.hypot(vx, vy)
             self.battery_volts = max(6.0, self.battery_volts
@@ -386,6 +401,9 @@ class MujocoMicroduckServer(MockMicroduckServer):
             if self._record_video and t0 - last_video >= self._video_period:
                 self.video_frames.append(self._render_third_person())
                 last_video = t0
+            if t0 - last_vision >= self.vision_period_s:
+                self._update_vision()
+                last_vision = t0
             if self._record_video and t0 - last_dump >= 2.0:
                 await asyncio.get_running_loop().run_in_executor(
                     None, self._dump_video)
@@ -410,23 +428,47 @@ class MujocoMicroduckServer(MockMicroduckServer):
         img.save(buf, format="JPEG", quality=70)
         return buf.getvalue()
 
-    def render_camera_frame(self) -> bytes:
-        """Duck-eye view from the head site (overrides the PIL mock)."""
+    def _duck_eye_camera(self) -> Any:
+        import numpy as _np
         cam = mujoco.MjvCamera()
         cam.type = mujoco.mjtCamera.mjCAMERA_FREE
         head_pos = self.data.site_xpos[self._head_site].copy()
         trunk_mat = self.data.xmat[self._trunk_bid].reshape(3, 3)
         fwd = trunk_mat[:, 0]
-        yaw = math.degrees(math.atan2(fwd[1], fwd[0]))
-        cam.lookat = head_pos + fwd * 0.25
-        cam.azimuth = yaw
-        cam.elevation = -15.0
-        cam.distance = 0.05
-        self._renderer.update_scene(self.data, camera=cam)
+        # camera sits exactly at the head site and aims at the floor 0.4 m
+        # ahead — depression adapts with head height, so the ball stays in
+        # view from point-blank to across the room
+        lookat = head_pos + fwd * 0.4
+        lookat[2] = 0.05
+        d = lookat - head_pos
+        dist = float(_np.linalg.norm(d))
+        cam.lookat = lookat
+        cam.azimuth = math.degrees(math.atan2(d[1], d[0]))
+        cam.elevation = math.degrees(math.asin(d[2] / dist))
+        cam.distance = dist
+        return cam
+
+    def _update_vision(self) -> None:
+        """Perception at reduced resolution to keep the physics loop fast."""
+        try:
+            self._vision_renderer.update_scene(
+                self.data, camera=self._duck_eye_camera())
+            img = Image.fromarray(self._vision_renderer.render())
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=70)
+            self._store_vision(buf.getvalue())
+        except Exception:
+            pass
+
+    def render_camera_frame(self) -> bytes:
+        """Duck-eye view from the head site (overrides the PIL mock)."""
+        self._renderer.update_scene(self.data, camera=self._duck_eye_camera())
         img = Image.fromarray(self._renderer.render())
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=70)
-        return buf.getvalue()
+        frame = buf.getvalue()
+        self._last_frame = frame
+        return frame
 
     def _dump_video(self) -> None:
         try:

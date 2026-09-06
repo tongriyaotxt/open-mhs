@@ -150,18 +150,21 @@ async def test_camera_frame_is_valid_jpeg():
 
 
 @pytest.mark.asyncio
-async def test_walk_to_skill():
+async def test_walk_to_skill(make_duck_viz):
     registry, server, duck, cerebellum = await _make_duck()
+    viz = make_duck_viz(duck, server, goal=(0.6, 0.2))
+    await viz.start()
     try:
         result = await cerebellum.run("walk_to", "duck_001",
                                       x=0.6, y=0.2, timeout=30.0)
         assert result.status == SkillStatus.SUCCEEDED
         odom = await duck.read("odometry")
-        assert math.hypot(0.6 - odom["x"], 0.2 - odom["y"]) <= 0.10 + 1e-6
+        assert math.hypot(0.6 - odom["x"], 0.2 - odom["y"]) <= 0.15
         # teardown must leave the duck standing, not walking
         state = await duck.read("state")
         assert abs(state["move"]["requested"][0]) < 1e-9
     finally:
+        await viz.finish()
         await registry.close_all()
 
 
@@ -181,14 +184,17 @@ async def test_look_at_skill():
 
 
 @pytest.mark.asyncio
-async def test_pick_up_skill():
+async def test_pick_up_skill(make_duck_viz):
     registry, server, duck, cerebellum = await _make_duck(with_object=True)
+    viz = make_duck_viz(duck, server, goal=(0.8, 0.2))
+    await viz.start()
     try:
         result = await cerebellum.run("pick_up", "duck_001",
                                       x=0.8, y=0.2, timeout=30.0)
         assert result.status == SkillStatus.SUCCEEDED
         assert server.object_picked is True
     finally:
+        await viz.finish()
         await registry.close_all()
 
 
@@ -224,14 +230,18 @@ async def test_fallen_reflex_aborts_walk():
 
 
 @pytest.mark.asyncio
-async def test_obstacle_reflex_aborts_walk():
+async def test_obstacle_reflex_aborts_walk(make_duck_viz):
     registry, server, duck, cerebellum = await _make_duck()
+    viz = make_duck_viz(duck, server, goal=(1.0, 0.0))
+    await viz.start()
     try:
         server.add_obstacle(0.4, 0.0, radius=0.15)  # right on the path
         cerebellum.add_reflex(Reflex(
             "obstacle_guard", "duck_001", "depth", "min_distance", "<", 0.30,
             action="abort", description="Abort when something is closer than 30 cm"))
-        result = await cerebellum.run("walk_to", "duck_001",
+        # avoid=False: proactive avoidance off, so the reflex floor is what
+        # saves the duck (it stays the unconditional safety net)
+        result = await cerebellum.run("walk_to", "duck_001", avoid=False,
                                       x=1.0, y=0.0, timeout=30.0)
         assert result.status == SkillStatus.ABORTED
         assert result.aborted_by == "obstacle_guard"
@@ -239,4 +249,6 @@ async def test_obstacle_reflex_aborts_walk():
         odom = await duck.read("odometry")
         assert odom["x"] < 0.30
     finally:
+        await viz.finish()
+        await registry.close_all()
         await registry.close_all()

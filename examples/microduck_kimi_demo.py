@@ -79,7 +79,7 @@ def find_target_in_frame(jpeg: bytes, odom: Dict[str, Any],
     r_px = max(2.0, math.sqrt(len(xs) * 4.0 / math.pi))
     focal = (w / 2.0) / math.tan(hfov / 2.0)
     rng = 0.05 * focal / r_px
-    bearing = math.atan((cx - w / 2.0) / focal)  # + = left of optical axis
+    bearing = math.atan((w / 2.0 - cx) / focal)  # + = left of optical axis
     yaw = odom["yaw"] + bearing
     return {
         "bearing_deg": round(math.degrees(bearing), 1),

@@ -24,7 +24,9 @@ def log(msg: str) -> None:
 async def main() -> None:
     from openmhs.adapters.robots.microduck import MicroduckDevice
     from openmhs.adapters.robots.microduck_mujoco import MujocoMicroduckServer
-    from openmhs.cerebellum import LookAtSkill, PickUpSkill, Reflex, WalkToSkill
+    from openmhs.cerebellum import (
+        FetchSkill, LookAtSkill, PickUpSkill, Reflex, WalkToSkill,
+    )
     from openmhs.mcp.server import MHSMcpServer
 
     assets = Path(__file__).resolve().parent / "mujoco_duck"
@@ -32,7 +34,9 @@ async def main() -> None:
 
     server = MujocoMicroduckServer(assets, viewer=True, record_video=True,
                                    video_path=str(video_pkl))
-    server.set_object(1.0, 0.35)            # yellow ball, world frame (m)
+    import os
+    ball = os.environ.get("MICRODUCK_BALL", "1.0,0.35").split(",")
+    server.set_object(float(ball[0]), float(ball[1]))  # yellow ball (m)
     server.add_obstacle(0.55, -0.25, 0.15)  # red obstacle pillar
 
     duck = MicroduckDevice("duck_001", server=server)
@@ -47,7 +51,11 @@ async def main() -> None:
     # The MuJoCo sim runs slower than wall-clock when rendering (offscreen
     # renders ~100 ms each), so give skills room to finish.
     mcp_server.skill_timeout_s = 300.0
-    for cls in (WalkToSkill, LookAtSkill, PickUpSkill):
+    # boot with everything learned in earlier lives
+    habits_file = Path(__file__).resolve().parent.parent / "demos" / "habits.json"
+    n_habits = mcp_server.cerebellum.load_habits(str(habits_file))
+    mcp_server.cerebellum._habits_path = str(habits_file)
+    for cls in (WalkToSkill, LookAtSkill, PickUpSkill, FetchSkill):
         mcp_server.cerebellum.register_skill(cls)
     mcp_server.cerebellum.add_reflex(Reflex(
         "fallen_guard", "duck_001", "safety", "fallen", ">=", 1.0,
@@ -60,6 +68,8 @@ async def main() -> None:
 
     log(f"[boot] MuJoCo duck up on port {server.port}, "
         f"capabilities: {', '.join(await duck.discover())}")
+    if n_habits:
+        log(f"[boot] loaded {n_habits} habit(s) from {habits_file}")
     log("[boot] MCP stdio server ready — waiting for client")
     try:
         await mcp_server.run_stdio()

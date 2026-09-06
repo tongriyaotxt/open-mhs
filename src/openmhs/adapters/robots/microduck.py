@@ -225,6 +225,14 @@ class MicroduckDevice(BaseDevice):
                 "camera", "One JPEG frame from the head camera (get_frame)",
                 {}, read_only=True),
             DeviceCapability(
+                "vision", "Cached scene perception: target/obstacle bearing "
+                "and range from continuous color-blob detection on the camera",
+                {}, read_only=True),
+            DeviceCapability(
+                "camera_frame", "The perception loop's latest camera JPEG "
+                "(cached, no fresh render)",
+                {}, read_only=True),
+            DeviceCapability(
                 "state", "Latest full robot.state frame",
                 {}, read_only=True),
         ]
@@ -339,6 +347,13 @@ class MicroduckDevice(BaseDevice):
                     "seq": result.get("seq", 0), "encoding": "jpeg"}
         if capability == "state":
             return dict(self._state_cache)
+        if capability == "vision":
+            return await self._rpc.call("vision.state", {})
+        if capability == "camera_frame":
+            result = await self._rpc.call("vision.frame", {})
+            b64 = result.get("jpeg_b64")
+            return {"jpeg": base64.b64decode(b64) if b64 else None,
+                    "seq": result.get("seq", 0), "encoding": "jpeg"}
         if capability == "head":
             head = self._state_cache.get("head", [0.0, 0.0, 0.0, 0.0])
             return {"neck_pitch": head[0], "head_pitch": head[1],
@@ -438,6 +453,12 @@ class MockMicroduckServer:
         self._frame_seq = 0
         self._tof_seq = 0
         self._running = False
+        # continuous perception cache (see _update_vision)
+        self._vision_cache: Dict[str, Any] = {"target": None, "obstacles": [],
+                                              "at": 0.0}
+        self._vision_seq = 0
+        self._last_frame: Optional[bytes] = None
+        self.vision_period_s = 0.3
 
     @property
     def port(self) -> int:
@@ -614,6 +635,18 @@ class MockMicroduckServer:
             await self._reply(writer, msg_id,
                               {"sensor": "vl53l5cx", "rows": 8, "cols": 8, "hz": 10})
 
+        elif method == "vision.state":
+            v = dict(self._vision_cache)
+            at = v.pop("at", 0.0)
+            v["age_s"] = round(time.monotonic() - at, 2) if at else None
+            await self._reply(writer, msg_id, v)
+        elif method == "vision.frame":
+            # the perception loop's latest camera JPEG (no fresh render)
+            await self._reply(writer, msg_id, {
+                "jpeg_b64": (base64.b64encode(self._last_frame).decode("ascii")
+                             if self._last_frame else None),
+                "seq": self._vision_seq})
+
         # -- on-demand ------------------------------------------------------------
         elif method == "robot.health":
             await self._reply(writer, msg_id, self._health())
@@ -668,6 +701,8 @@ class MockMicroduckServer:
                 "gain": 32 if self.enabled else None,
             },
             "loop": {"hz": self.loop_hz, "missed": self.missed},
+            "episode": {"active": bool(getattr(self, "_pick_active", False)),
+                        "phase": round(getattr(self, "_pick_phase", 0.0), 2)},
             "joints": [0.0] * 15,
             "targets": [0.0] * 15,
             "odom": {"position": [self.x, self.y, self.TRUNK_HEIGHT],
@@ -695,6 +730,7 @@ class MockMicroduckServer:
         tof_period = 1.0 / 10.0
         last_state = 0.0
         last_tof = 0.0
+        last_vision = 0.0
         while self._running:
             now = time.monotonic()
 
@@ -745,13 +781,42 @@ class MockMicroduckServer:
                 self._tof_seq += 1
                 await self._broadcast(self._tof_subs, "tof.frame", self._tof_frame())
                 last_tof = now
+            if now - last_vision >= self.vision_period_s:
+                self._update_vision()
+                last_vision = now
 
             await asyncio.sleep(dt)
+
+    # -- perception --------------------------------------------------------------
+
+    def _update_vision(self) -> None:
+        """Refresh the scene-perception cache (target/obstacle bearing+range)."""
+        try:
+            self._store_vision(self.render_camera_frame())
+        except Exception:
+            pass
+
+    def _store_vision(self, frame: bytes) -> None:
+        from openmhs.cerebellum.perception import analyze_scene
+        self._last_frame = frame
+        self._vision_seq += 1
+        self._vision_cache = analyze_scene(
+            frame, {"x": self.x, "y": self.y, "yaw": self.yaw})
+        self._vision_cache["at"] = time.monotonic()
+        self._vision_cache["seq"] = self._vision_seq
+
+    def latest_frame(self) -> Optional[bytes]:
+        """Most recent camera JPEG (from the perception loop), if any."""
+        return self._last_frame
 
     # -- sensors ----------------------------------------------------------------
 
     def _obstacle_distance(self) -> float:
-        """Forward distance to the nearest obstacle in front of the duck (m)."""
+        """Forward distance to the nearest obstacle in front of the duck (m).
+
+        The pickable object is deliberately *not* an obstacle — the reflex
+        guard exists to stop collisions, and the ball is the thing we're
+        allowed (expected) to approach."""
         best = 4.0  # ToF max range
         fx, fy = math.cos(self.yaw), math.sin(self.yaw)
         for ox, oy, r in self.obstacles:
@@ -760,13 +825,6 @@ class MockMicroduckServer:
             lateral = abs(-rel_x * fy + rel_y * fx)
             if forward > 0 and lateral <= r + 0.05:
                 best = min(best, max(0.0, forward - r))
-        if self.object is not None and not self.object["picked"]:
-            rel_x = self.object["x"] - self.x
-            rel_y = self.object["y"] - self.y
-            forward = rel_x * fx + rel_y * fy
-            lateral = abs(-rel_x * fy + rel_y * fx)
-            if forward > 0 and lateral <= 0.10:
-                best = min(best, max(0.0, forward - 0.05))
         return best
 
     def _tof_frame(self) -> Dict[str, Any]:
@@ -819,7 +877,8 @@ class MockMicroduckServer:
             bearing = math.atan2(lat, fwd)
             if abs(bearing) > self.CAMERA_HFOV / 2.0:
                 return
-            cx = w / 2.0 + math.tan(bearing) * focal
+            # pinhole: left-of-axis (+bearing) lands on the image's left half
+            cx = w / 2.0 - math.tan(bearing) * focal
             size = min(w * 2.0, focal * radius / fwd)
             # ground objects sit TRUNK_HEIGHT below the trunk origin
             cy = horizon + focal * (self.TRUNK_HEIGHT - height) / fwd

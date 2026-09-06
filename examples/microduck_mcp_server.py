@@ -85,7 +85,9 @@ async def main() -> None:
     from openmhs.adapters.robots.microduck import (
         MicroduckDevice, MockMicroduckServer,
     )
-    from openmhs.cerebellum import LookAtSkill, PickUpSkill, Reflex, WalkToSkill
+    from openmhs.cerebellum import (
+        FetchSkill, LookAtSkill, PickUpSkill, Reflex, WalkToSkill,
+    )
     from openmhs.mcp.server import MHSMcpServer
 
     # Same scene as examples/microduck_kimi_demo.py
@@ -102,7 +104,7 @@ async def main() -> None:
     await registry.register(duck)
 
     mcp_server = MHSMcpServer(registry)
-    for cls in (WalkToSkill, LookAtSkill, PickUpSkill):
+    for cls in (WalkToSkill, LookAtSkill, PickUpSkill, FetchSkill):
         mcp_server.cerebellum.register_skill(cls)
     mcp_server.cerebellum.add_reflex(Reflex(
         "fallen_guard", "duck_001", "safety", "fallen", ">=", 1.0,

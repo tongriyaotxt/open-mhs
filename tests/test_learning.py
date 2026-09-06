@@ -149,13 +149,15 @@ async def test_learned_skill_runs_and_generalizes():
 
 
 @pytest.mark.asyncio
-async def test_habit_autonomy_levels():
+async def test_habit_autonomy_levels(make_arm_viz):
     registry = DeviceRegistry()
     arm = SimArmDevice("arm_001", max_speed=150.0)
     await arm.connect()
     await registry.register(arm)
     cerebellum = Cerebellum(registry, rate_hz=20.0)
     cerebellum.register_defaults()
+    viz = make_arm_viz(arm, goal=(400, 0, 300))
+    await viz.start()
     try:
         counter = [0]
         for g in ({"x": 400.0, "y": 0.0, "z": 300.0},
@@ -187,17 +189,20 @@ async def test_habit_autonomy_levels():
         far = await cerebellum.habit_check("arm_001", {"x": 100.0, "y": 300.0, "z": 100.0})
         assert far is None
     finally:
+        await viz.finish()
         await registry.close_all()
 
 
 @pytest.mark.asyncio
-async def test_reflex_still_outranks_learned_skill():
+async def test_reflex_still_outranks_learned_skill(make_arm_viz):
     registry = DeviceRegistry()
     arm = SimArmDevice("arm_001", max_speed=150.0)
     await arm.connect()
     await registry.register(arm)
     cerebellum = Cerebellum(registry, rate_hz=20.0)
     cerebellum.register_defaults()
+    viz = make_arm_viz(arm, goal=(400, 0, 300))
+    await viz.start()
     try:
         counter = [0]
         for g in ({"x": 400.0, "y": 0.0, "z": 300.0},
@@ -219,4 +224,5 @@ async def test_reflex_still_outranks_learned_skill():
         assert result.status == SkillStatus.ABORTED
         assert result.aborted_by == "obstacle_guard"
     finally:
+        await viz.finish()
         await registry.close_all()

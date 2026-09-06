@@ -18,7 +18,9 @@ from openmhs.cerebellum.record import RecordingDevice, RecordingSession
 from openmhs.cerebellum.reflex import Reflex, ReflexLayer
 from openmhs.cerebellum.sim import SimArmDevice
 from openmhs.cerebellum.skill import Skill, SkillResult, SkillStatus, SkillTick
-from openmhs.cerebellum.skills.microduck import LookAtSkill, PickUpSkill, WalkToSkill
+from openmhs.cerebellum.skills.microduck import (
+    FetchSkill, LookAtSkill, PickUpSkill, WalkToSkill,
+)
 
 __all__ = [
     "Autonomy",
@@ -41,6 +43,7 @@ __all__ = [
     "SkillStatus",
     "SkillTick",
     "LookAtSkill",
+    "FetchSkill",
     "PickUpSkill",
     "WalkToSkill",
     "make_learned_skill",

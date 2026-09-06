@@ -27,6 +27,9 @@ class RecordingDevice(BaseDevice):
     def __init__(self, inner: BaseDevice):
         self._inner = inner
         super().__init__(inner.metadata)
+        # every write the teacher issues, in order — the "action" channel of
+        # full-sensory episode recording (see cerebellum/episode.py)
+        self.action_log: List[Dict[str, Any]] = []
 
     @property
     def state(self) -> DeviceState:  # type: ignore[override]
@@ -36,6 +39,8 @@ class RecordingDevice(BaseDevice):
         return await self._inner.read(capability, **params)
 
     async def _do_write(self, capability: str, **params: Any) -> Dict[str, Any]:
+        self.action_log.append({"t": time.time(), "capability": capability,
+                                "params": {k: v for k, v in params.items()}})
         return await self._inner.write(capability, **params)
 
     async def close(self) -> None:

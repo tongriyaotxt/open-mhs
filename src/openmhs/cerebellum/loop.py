@@ -40,8 +40,12 @@ class Cerebellum:
         self._stop_requested = False
         # learning state
         self._demos: Dict[str, List[Demo]] = {}
+        self._episodes: Dict[str, List[str]] = {}
+        self._habits_path = "demos/habits.json"
         self._recording: Optional[RecordingSession] = None
         self._recording_device: Optional[str] = None
+        self._recording_full = False
+        self._episode_recorder = None
         self.habits = HabitEngine()
 
     # -- skill library ------------------------------------------------------
@@ -82,11 +86,17 @@ class Cerebellum:
     # -- learning: record → consolidate → habit -------------------------------
 
     async def begin_recording(self, label: str, device_id: str,
-                              observe_capability: str = "cartesian_position") -> None:
+                              observe_capability: str = "cartesian_position",
+                              full: bool = False,
+                              out_dir: Optional[str] = None) -> None:
         """Start watching the brain teach a task on `device_id`.
 
         The device is transparently swapped for a recording proxy; the
         brain's control path (Python/CLI/MCP) needs no changes.
+
+        With ``full=True``, an EpisodeRecorder additionally captures every
+        sensory channel (odometry, depth, safety, vision + camera frames)
+        and every action — an RL-style trajectory dataset without rewards.
         """
         if self._recording is not None:
             raise RuntimeError("A recording session is already active")
@@ -100,6 +110,16 @@ class Cerebellum:
         await session.start()
         self._recording = session
         self._recording_device = device_id
+        self._recording_full = False
+        if full:
+            from openmhs.cerebellum.episode import EpisodeRecorder
+            self._episode_recorder = EpisodeRecorder(
+                label, device, out_dir or "demos",
+                action_log=proxy.action_log)
+            await self._episode_recorder.start()
+            self._recording_full = True
+            self._habits_path = str(
+                __import__("pathlib").Path(out_dir or "demos") / "habits.json")
 
     async def end_recording(self, success: bool = True) -> Optional[Dict[str, Any]]:
         """Stop teaching; store the demo if it was successful."""
@@ -114,15 +134,120 @@ class Cerebellum:
             self.registry._devices[device_id] = proxy._inner
         self._recording = None
         self._recording_device = None
-        if demo is None:
+        episode_info = None
+        if getattr(self, "_recording_full", False):
+            episode_info = await self._episode_recorder.stop(success=success)
+            self._recording_full = False
+            self._episode_recorder = None
+            if episode_info is not None:
+                self._episodes.setdefault(session.label, []).append(
+                    episode_info["episode_dir"])
+        if demo is not None:
+            self._demos.setdefault(session.label, []).append(demo)
+        if demo is None and episode_info is None:
             return None
-        self._demos.setdefault(session.label, []).append(demo)
-        n = len(self._demos[session.label])
-        return {
+        n = len(self._demos.get(session.label, []))
+        result: Dict[str, Any] = {
             "label": session.label,
-            "samples": len(demo.positions),
             "demos_recorded": n,
         }
+        if demo is not None:
+            result["samples"] = len(demo.positions)
+        if episode_info is not None:
+            result["episode"] = episode_info
+        return result
+
+    # -- habit persistence ------------------------------------------------------
+
+    def save_habits(self, path: Optional[str] = None) -> None:
+        """Persist habits so a later process (e.g. a fresh MCP server) boots
+        with everything it ever learned."""
+        import json
+        from pathlib import Path
+        p = Path(path or self._habits_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        data = [
+            {
+                "label": h.label,
+                "skill_name": h.skill_name,
+                "device_id": h.device_id,
+                "goal_envelope": h.goal_envelope,
+                "autonomy": h.autonomy.value,
+                "times_triggered": h.times_triggered,
+                "scene_precondition": h.scene_precondition,
+            }
+            for h in self.habits._habits.values()
+        ]
+        p.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                     encoding="utf-8")
+
+    def load_habits(self, path: Optional[str] = None) -> int:
+        """Load previously persisted habits; returns how many were loaded."""
+        import json
+        from pathlib import Path
+        p = Path(path or self._habits_path)
+        if not p.exists():
+            return 0
+        for d in json.loads(p.read_text(encoding="utf-8")):
+            self.habits.add(Habit(
+                label=d["label"],
+                skill_name=d["skill_name"],
+                device_id=d["device_id"],
+                goal_envelope={k: tuple(v) for k, v in
+                               d.get("goal_envelope", {}).items()},
+                autonomy=Autonomy(d.get("autonomy", "suggest")),
+                times_triggered=d.get("times_triggered", 0),
+                scene_precondition=d.get("scene_precondition"),
+            ))
+        return len(self.habits._habits)
+
+    def consolidate_episode_habit(
+            self, label: str, device_id: str, skill_name: str = "fetch",
+            autonomy: Autonomy = Autonomy.SUGGEST) -> Dict[str, Any]:
+        """Crystallize full-sensory episodes into a scene-gated habit.
+
+        Imitation without rewards: the episodes showed *when* the task works
+        (a matching scene in the camera) and *how* (the motor primitive). We
+        keep the hand-built primitive (``fetch``) and learn the trigger:
+        a scene precondition distilled from what the camera saw when the
+        demonstrations started.
+        """
+        from openmhs.cerebellum.episode import load_episode_summary
+        eps = [load_episode_summary(d) for d in self._episodes.get(label, [])]
+        eps = [e for e in eps if e and e["meta"].get("success", True)]
+        if not eps:
+            return {"success": False,
+                    "message": f"'{label}' 没有可用的全模态示范（需要至少 1 次成功录制）"}
+        bearings, ranges = [], []
+        for e in eps:
+            vision = ((e["first"] or {}).get("obs") or {}).get("vision") or {}
+            target = vision.get("target")
+            if target is None:
+                return {"success": False,
+                        "message": f"'{label}' 的示范开始时相机里看不到目标，无法学习场景前置条件"}
+            bearings.append(abs(float(target.get("bearing_deg", 0.0))))
+            ranges.append(float(target.get("range_m", 0.0)))
+        precondition = {
+            "require_target": True,
+            "bearing_tol_deg": max(35.0, max(bearings) + 10.0),
+            "range_max_m": max(2.0, max(ranges) + 0.5),
+        }
+        self.habits.add(Habit(
+            label=label,
+            skill_name=skill_name,
+            device_id=device_id,
+            goal_envelope={},
+            autonomy=autonomy,
+            scene_precondition=precondition,
+        ))
+        self.save_habits()
+        return {"success": True,
+                "message": (f"'{label}' 已固化为习惯：{len(eps)} 次全模态示范，"
+                            f"场景前置条件 {precondition}，"
+                            f"自主级别 {autonomy.value}"),
+                "episodes_used": len(eps),
+                "scene_precondition": precondition,
+                "skill_name": skill_name}
 
     def consolidate(self, label: str, device_id: str,
                     min_demos: int = 3,
@@ -152,6 +277,16 @@ class Cerebellum:
         habit = self.habits.match(device_id, goal)
         if habit is None:
             return None
+        # scene-gated habits (learned from full-sensory episodes) only fire
+        # when the camera currently sees a matching scene
+        if habit.scene_precondition:
+            device = self.registry.get_device(device_id)
+            try:
+                vision = await device.read("vision")  # type: ignore[union-attr]
+            except Exception:
+                vision = None
+            if not habit.matches_scene(vision):
+                return None
         if habit.autonomy == Autonomy.SUGGEST:
             return {
                 "suggestion": f"这个目标和已学会的技能 '{habit.label}' 很像",

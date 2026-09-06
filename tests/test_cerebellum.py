@@ -25,8 +25,10 @@ async def _make_cerebellum():
 
 
 @pytest.mark.asyncio
-async def test_reach_converges():
+async def test_reach_converges(make_arm_viz):
     registry, arm, cerebellum = await _make_cerebellum()
+    viz = make_arm_viz(arm, goal=(450, 100, 200))
+    await viz.start()
     try:
         fm = ExponentialApproachModel(plant_max_speed=150.0, anomaly_threshold=15.0)
         result = await cerebellum.run(
@@ -39,12 +41,15 @@ async def test_reach_converges():
         # clean run: no anomalies
         assert result.max_prediction_error < 15.0
     finally:
+        await viz.finish()
         await registry.close_all()
 
 
 @pytest.mark.asyncio
-async def test_reflex_aborts_fast():
+async def test_reflex_aborts_fast(make_arm_viz):
     registry, arm, cerebellum = await _make_cerebellum()
+    viz = make_arm_viz(arm, goal=(450, 100, 150))
+    await viz.start()
     try:
         # move to a known start
         await cerebellum.run("reach", "arm_001", x=300, y=200, z=300, speed=150)
@@ -60,12 +65,15 @@ async def test_reflex_aborts_fast():
         assert result.reflex_reaction_s is not None
         assert result.reflex_reaction_s <= 2.0 / cerebellum.rate_hz  # ≤ 2 ticks
     finally:
+        await viz.finish()
         await registry.close_all()
 
 
 @pytest.mark.asyncio
-async def test_forward_model_detects_anomaly_and_recovers():
+async def test_forward_model_detects_anomaly_and_recovers(make_arm_viz):
     registry, arm, cerebellum = await _make_cerebellum()
+    viz = make_arm_viz(arm, goal=(300, 200, 300))
+    await viz.start()
     try:
         fm = ExponentialApproachModel(plant_max_speed=150.0, anomaly_threshold=15.0)
         task = asyncio.create_task(
@@ -79,12 +87,15 @@ async def test_forward_model_detects_anomaly_and_recovers():
         assert result.corrections_applied >= 1     # cerebellum slowed down
         assert result.status == SkillStatus.SUCCEEDED  # and still converged
     finally:
+        await viz.finish()
         await registry.close_all()
 
 
 @pytest.mark.asyncio
-async def test_grasp_with_force_feedback():
+async def test_grasp_with_force_feedback(make_arm_viz):
     registry, arm, cerebellum = await _make_cerebellum()
+    viz = make_arm_viz(arm, goal=(400, 0, 100))
+    await viz.start()
     try:
         arm.set_object(width_pct=30.0)
         result = await cerebellum.run(
@@ -94,4 +105,5 @@ async def test_grasp_with_force_feedback():
         grip = await arm.read("gripper")
         assert grip["force"] >= 30.0
     finally:
+        await viz.finish()
         await registry.close_all()

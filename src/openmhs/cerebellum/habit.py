@@ -34,6 +34,10 @@ class Habit:
     goal_envelope: Dict[str, Tuple[float, float]]
     autonomy: Autonomy = Autonomy.SUGGEST
     times_triggered: int = 0
+    # learned from full-sensory episodes: the scene must look like the demos
+    # (e.g. {"require_target": True, "bearing_tol_deg": 45.0}) — the habit
+    # only fires when the camera currently sees a matching scene.
+    scene_precondition: Optional[Dict[str, Any]] = None
 
     def matches(self, device_id: str, goal: Dict[str, float]) -> bool:
         if device_id != self.device_id:
@@ -41,6 +45,24 @@ class Habit:
         for axis, (lo, hi) in self.goal_envelope.items():
             g = goal.get(axis)
             if g is None or not (lo <= float(g) <= hi):
+                return False
+        return True
+
+    def matches_scene(self, vision: Optional[Dict[str, Any]]) -> bool:
+        """Check the current perception cache against the learned scene."""
+        if not self.scene_precondition:
+            return True
+        if vision is None:
+            return False
+        target = vision.get("target")
+        if self.scene_precondition.get("require_target") and target is None:
+            return False
+        if target is not None:
+            tol = float(self.scene_precondition.get("bearing_tol_deg", 45.0))
+            if abs(float(target.get("bearing_deg", 0.0))) > tol:
+                return False
+            rmax = float(self.scene_precondition.get("range_max_m", 5.0))
+            if float(target.get("range_m", 0.0)) > rmax:
                 return False
         return True
 
@@ -68,6 +90,7 @@ class HabitEngine:
                 "device_id": h.device_id,
                 "autonomy": h.autonomy.value,
                 "times_triggered": h.times_triggered,
+                "scene_precondition": h.scene_precondition,
                 "goal_envelope": {k: [round(v0, 1), round(v1, 1)]
                                   for k, (v0, v1) in h.goal_envelope.items()},
             }

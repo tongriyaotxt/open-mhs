@@ -11,3 +11,5 @@ cad_mcp.log
 examples/out/*.log
 examples/out/*.pkl
 examples/out/*.tmp
+demos/
+tests/artifacts/

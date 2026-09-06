@@ -35,6 +35,21 @@ class MHSMcpServer:
         # Default per-skill wall-clock timeout for mhs_skill_run; launchers
         # with slower-than-realtime sims (e.g. MuJoCo + live viewer) raise it.
         self.skill_timeout_s = 60.0
+        # background skill execution state
+        self._skill_task: Optional[asyncio.Task] = None
+        self._skill_last: Optional[Dict[str, Any]] = None
+
+    async def _run_skill_tracked(self, skill: str, device_id: str,
+                                 params: Dict[str, Any]) -> None:
+        """Background mhs_skill_run body; stores the summary when done."""
+        try:
+            result = await self.cerebellum.run(
+                skill_name=skill, device_id=device_id,
+                timeout=self.skill_timeout_s, **params)
+            self._skill_last = _skill_summary(result)
+        except Exception as e:
+            self._skill_last = {"skill": skill, "status": "ERROR",
+                                "detail": str(e)}
 
     async def list_tools(self) -> List[Dict[str, Any]]:
         """List available MHS tools for MCP."""
@@ -93,7 +108,9 @@ class MHSMcpServer:
             "description": (
                 "Run a closed-loop skill on a device (e.g. reach, grasp). "
                 "The cerebellum handles real-time feedback, error correction "
-                "and reflexes; the brain only supplies intent and parameters."
+                "and reflexes; the brain only supplies intent and parameters. "
+                "Set background=true to start it asynchronously and poll "
+                "mhs_skill_status while you keep observing/planning."
             ),
             "inputSchema": {
                 "type": "object",
@@ -101,8 +118,33 @@ class MHSMcpServer:
                     "skill": {"type": "string", "description": "Skill name, see mhs_skill_list"},
                     "device_id": {"type": "string", "description": "Target device ID"},
                     "params": {"type": "object", "description": "Skill parameters"},
+                    "background": {"type": "boolean", "default": False,
+                                   "description": "Run asynchronously; poll mhs_skill_status"},
                 },
                 "required": ["skill", "device_id"],
+            },
+        })
+        tools.append({
+            "name": "mhs_skill_status",
+            "description": "Check a background skill started with mhs_skill_run(background=true)",
+            "inputSchema": {"type": "object", "properties": {}},
+        })
+        tools.append({
+            "name": "mhs_request",
+            "description": (
+                "Ask the cerebellum to handle a task through learned habits "
+                "(the unconscious pathway). If a habit covers the request and "
+                "the scene matches what it learned, it executes immediately "
+                "with zero further planning. Returns {'learned': false} when "
+                "no habit applies — then plan it yourself with the other tools."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "device_id": {"type": "string"},
+                    "goal": {"type": "object", "default": {}},
+                },
+                "required": ["device_id"],
             },
         })
         tools.append({
@@ -116,13 +158,18 @@ class MHSMcpServer:
             "description": (
                 "Start recording a teaching session: you (the brain) control the "
                 "device with normal read/write calls while the cerebellum records "
-                "the trajectory for later skill learning"
+                "the trajectory for later skill learning. Set full=true to also "
+                "capture every sensory channel (odometry, depth, safety, vision "
+                "and camera frames) plus every action — an RL-style trajectory "
+                "dataset without rewards, for imitation learning."
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "label": {"type": "string", "description": "Task label, e.g. 'pick_cup'"},
                     "device_id": {"type": "string"},
+                    "full": {"type": "boolean", "default": False,
+                             "description": "Full-sensory episode recording (all channels + camera)"},
                 },
                 "required": ["label", "device_id"],
             },
@@ -148,6 +195,8 @@ class MHSMcpServer:
                 "properties": {
                     "label": {"type": "string"},
                     "device_id": {"type": "string"},
+                    "autonomy": {"type": "string", "default": "suggest",
+                                 "description": "Habit autonomy: off/suggest/auto"},
                 },
                 "required": ["label", "device_id"],
             },
@@ -171,8 +220,40 @@ class MHSMcpServer:
             return [{"type": "text", "text": str(self.cerebellum.list_skills())}]
         if name == "mhs_skill_stop":
             self.cerebellum.stop_current()
+            if self._skill_task is not None and not self._skill_task.done():
+                self._skill_task.cancel()
             return [{"type": "text", "text": "Stop requested"}]
+        if name == "mhs_skill_status":
+            running = self._skill_task is not None and not self._skill_task.done()
+            return [{"type": "text", "text": str({
+                "running": running,
+                "result": self._skill_last,
+            })}]
+        if name == "mhs_request":
+            try:
+                outcome = await self.cerebellum.habit_check(
+                    arguments.get("device_id", ""),
+                    arguments.get("goal") or {})
+            except Exception as e:
+                return [{"type": "text", "text": f"Error: {e}"}]
+            if outcome is None:
+                return [{"type": "text", "text": str({"learned": False})}]
+            outcome = dict(outcome)
+            outcome["learned"] = True
+            return [{"type": "text", "text": str(outcome)}]
         if name == "mhs_skill_run":
+            if arguments.get("background"):
+                if self._skill_task is not None and not self._skill_task.done():
+                    return [{"type": "text", "text":
+                             "Another skill is already running in the background"}]
+                self._skill_last = None
+                self._skill_task = asyncio.create_task(self._run_skill_tracked(
+                    arguments.get("skill", ""),
+                    arguments.get("device_id", ""),
+                    arguments.get("params") or {}))
+                return [{"type": "text", "text": str({
+                    "started": True, "skill": arguments.get("skill", ""),
+                    "hint": "poll mhs_skill_status"})}]
             try:
                 result = await self.cerebellum.run(
                     skill_name=arguments.get("skill", ""),
@@ -182,24 +263,20 @@ class MHSMcpServer:
                 )
             except Exception as e:
                 return [{"type": "text", "text": f"Skill error: {e}"}]
-            summary = {
-                "skill": result.skill,
-                "status": result.status.name,
-                "duration_s": round(result.duration_s, 3),
-                "ticks": result.ticks,
-                "max_prediction_error": round(result.max_prediction_error, 3),
-                "corrections_applied": result.corrections_applied,
-                "aborted_by": result.aborted_by,
-                "detail": result.detail,
-            }
+            summary = _skill_summary(result)
             return [{"type": "text", "text": str(summary)}]
 
         # Learning tools
         if name == "mhs_record_start":
             try:
                 await self.cerebellum.begin_recording(
-                    arguments.get("label", ""), arguments.get("device_id", ""))
-                return [{"type": "text", "text": "Recording started. Now control the device; the cerebellum is watching."}]
+                    arguments.get("label", ""), arguments.get("device_id", ""),
+                    full=bool(arguments.get("full", False)))
+                mode = "full-sensory (all channels + camera)" \
+                    if arguments.get("full") else "trajectory"
+                return [{"type": "text", "text":
+                         f"Recording started ({mode}). Now control the device; "
+                         "the cerebellum is watching."}]
             except Exception as e:
                 return [{"type": "text", "text": f"Error: {e}"}]
         if name == "mhs_record_stop":
@@ -211,8 +288,15 @@ class MHSMcpServer:
                 return [{"type": "text", "text": f"Error: {e}"}]
         if name == "mhs_consolidate":
             try:
-                result = self.cerebellum.consolidate(
-                    arguments.get("label", ""), arguments.get("device_id", ""))
+                label = arguments.get("label", "")
+                device_id = arguments.get("device_id", "")
+                if self.cerebellum._episodes.get(label):
+                    from openmhs.cerebellum.habit import Autonomy
+                    aut = Autonomy(arguments.get("autonomy", "suggest"))
+                    result = self.cerebellum.consolidate_episode_habit(
+                        label, device_id, autonomy=aut)
+                    return [{"type": "text", "text": str(result)}]
+                result = self.cerebellum.consolidate(label, device_id)
                 return [{"type": "text", "text": result.message}]
             except Exception as e:
                 return [{"type": "text", "text": f"Error: {e}"}]
@@ -325,6 +409,19 @@ class MHSMcpServer:
         
         while True:
             await asyncio.sleep(3600)
+
+
+def _skill_summary(result: Any) -> Dict[str, Any]:
+    return {
+        "skill": result.skill,
+        "status": result.status.name,
+        "duration_s": round(result.duration_s, 3),
+        "ticks": result.ticks,
+        "max_prediction_error": round(result.max_prediction_error, 3),
+        "corrections_applied": result.corrections_applied,
+        "aborted_by": result.aborted_by,
+        "detail": result.detail,
+    }
 
 
 def _to_content_blocks(data: Any) -> List[Dict[str, Any]]:
